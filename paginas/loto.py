@@ -8,6 +8,7 @@ import modulos.fisica_filtros as filtros
 import modulos.gsheets_helper as gsh
 import modulos.wheeling as wheeling
 import modulos.analisis_avanzado as av
+import modulos.backtest as bt
 
 COLS_BOVEDA = ['Fecha Generada', 'Socio', 'Bola_1', 'Bola_2', 'Bola_3',
                'Bola_4', 'Bola_5', 'Bola_6', 'Loto_Mas', 'Super_Mas', 'Suma']
@@ -19,7 +20,7 @@ if 'memoria_loto' not in st.session_state:
 
 tz_rd = pytz.timezone('America/Santo_Domingo')
 ahora = datetime.datetime.now(tz_rd)
-hoy_str = ahora.strftime("%Y-%m-%d")
+hoy_str = ahora.strftime("%Y-%m-%d %H:%M")  # con hora: decide a qué sorteo va la jugada
 
 
 def normalizar_fecha_iso(texto):
@@ -28,6 +29,19 @@ def normalizar_fecha_iso(texto):
         return None if pd.isna(f) else f.strftime('%Y-%m-%d')
     except Exception:
         return None
+
+
+def sorteo_de_la_jugada(fecha_generada, fechas_sorteos):
+    """Devuelve la fecha (YYYY-MM-DD) del ÚNICO sorteo al que va una jugada:
+    el primero que se celebra (8:55 PM) después de generarla.
+    Jugadas viejas guardadas sin hora cuentan desde las 00:00 de ese día."""
+    f = pd.to_datetime(str(fecha_generada), errors='coerce')
+    if pd.isna(f):
+        return None
+    for fs in sorted(fechas_sorteos):
+        if pd.Timestamp(fs) + pd.Timedelta(hours=20, minutes=55) > f:
+            return fs
+    return None  # su sorteo todavía no ha salido
 
 
 def proximo_sorteo(ahora):
@@ -134,21 +148,22 @@ with st.sidebar:
 st.subheader("👁️ El Oráculo: Radar de Aciertos")
 aciertos_detectados = []
 if not df_historial.empty and not df_boveda.empty:
+    sorteos_por_fecha = {r['Fecha']: {int(r[c]) for c in BOLAS_COLS}
+                         for _, r in df_historial.iterrows()}
     for _, mi_j in df_boveda.iterrows():
         try:
             mis_nums = {int(mi_j[c]) for c in BOLAS_COLS}
-            f_gen = normalizar_fecha_iso(mi_j['Fecha Generada'])
-            if not f_gen:
+            f_sorteo = sorteo_de_la_jugada(mi_j['Fecha Generada'], sorteos_por_fecha.keys())
+            if not f_sorteo:
                 continue
-            for _, oficial in df_historial[df_historial['Fecha'] >= f_gen].iterrows():
-                hits = mis_nums & {int(oficial[c]) for c in BOLAS_COLS}
-                if len(hits) >= 3:
-                    aciertos_detectados.append({
-                        "Fecha Sorteo": oficial['Fecha'],
-                        "Socio": mi_j.get('Socio', 'Tommy'),
-                        "Aciertos": len(hits),
-                        "Números": sorted(hits)
-                    })
+            hits = mis_nums & sorteos_por_fecha[f_sorteo]
+            if len(hits) >= 3:
+                aciertos_detectados.append({
+                    "Fecha Sorteo": f_sorteo,
+                    "Socio": mi_j.get('Socio', 'Tommy'),
+                    "Aciertos": len(hits),
+                    "Números": sorted(hits)
+                })
         except Exception:
             continue
 
@@ -161,6 +176,8 @@ if aciertos_detectados:
         st.caption(f"... y {len(aciertos_detectados) - 10} más")
 else:
     st.info("Radar vigilando... sin aciertos de 3+ números aún.")
+st.caption("Cada jugada se compara solo con el sorteo para el que se generó. "
+           "Al azar, una jugada pega 3 o más el 3,3% de las veces.")
 
 st.divider()
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
@@ -191,7 +208,8 @@ def mostrar_con_score(df):
         return 'background-color: #B71C1C; color: white'
     st.dataframe(df.style.map(color_score, subset=['Score']),
                  hide_index=True, width='stretch')
-    st.caption("🎯 Score: 🟢 75+ alineada con el análisis | 🟡 50-74 | 🔴 <50")
+    st.caption("🎯 Score: mide el estilo de la jugada (suma, decenas, calientes/atrasados). "
+               "No cambia la probabilidad de ganar: en el backtest las jugadas 🟢 aciertan igual que las 🔴.")
 
 
 with tab1:
@@ -280,33 +298,37 @@ with tab3:
                     nums_grupo, garantia=garantia,
                     aciertos_objetivo=objetivo, max_boletos=max_bol)
 
-            if info.get("error"):
-                st.error(info["error"])
+            st.session_state.rueda_loto = (boletos, info, objetivo, garantia)
+
+    if st.session_state.get('rueda_loto'):
+        boletos, info, objetivo, garantia = st.session_state.rueda_loto
+        if info.get("error"):
+            st.error(info["error"])
+        else:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Boletos", info["n_boletos"])
+            m2.metric("Costo total", f"RD$ {info['costo']:,}")
+            m3.metric("Cobertura", f"{info['cobertura_pct']}%")
+
+            if info["completa"]:
+                st.success(f"✅ Garantía COMPLETA: si salen {objetivo} de tus "
+                           f"{info['n_numeros']} números, tendrás mínimo {garantia} aciertos asegurados.")
             else:
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Boletos", info["n_boletos"])
-                m2.metric("Costo total", f"RD$ {info['costo']:,}")
-                m3.metric("Cobertura", f"{info['cobertura_pct']}%")
+                st.warning(f"Cobertura parcial ({info['cobertura_pct']}%). "
+                           f"Sube el máximo de boletos para garantía completa.")
 
-                if info["completa"]:
-                    st.success(f"✅ Garantía COMPLETA: si salen {objetivo} de tus "
-                               f"{info['n_numeros']} números, tendrás mínimo {garantia} aciertos asegurados.")
-                else:
-                    st.warning(f"Cobertura parcial ({info['cobertura_pct']}%). "
-                               f"Sube el máximo de boletos para garantía completa.")
+            df_bol = pd.DataFrame(boletos, columns=[f"N{i}" for i in range(1, 7)])
+            df_bol.index = [f"Boleto {i+1}" for i in range(len(boletos))]
+            st.dataframe(df_bol, width='stretch')
 
-                df_bol = pd.DataFrame(boletos, columns=[f"N{i}" for i in range(1, 7)])
-                df_bol.index = [f"Boleto {i+1}" for i in range(len(boletos))]
-                st.dataframe(df_bol, width='stretch')
-
-                # Guardar a bóveda opcional
-                if st.button("💾 Guardar rueda en bóveda"):
-                    filas = []
-                    for b in boletos:
-                        import random as _r
-                        filas.append([hoy_str, "Rueda"] + list(b) +
-                                     [_r.randint(1, 12), _r.randint(1, 15), sum(b)])
-                    guardar_jugadas(pd.DataFrame(filas, columns=COLS_BOVEDA), "boletos de rueda")
+            # Guardar a bóveda opcional
+            if st.button("💾 Guardar rueda en bóveda"):
+                import random as _r
+                filas = []
+                for b in boletos:
+                    filas.append([hoy_str, "Rueda"] + list(b) +
+                                 [_r.randint(1, 12), _r.randint(1, 15), sum(b)])
+                guardar_jugadas(pd.DataFrame(filas, columns=COLS_BOVEDA), "boletos de rueda")
 
 with tab4:
     st.subheader("📂 Bóveda de Jugadas")
@@ -337,20 +359,19 @@ with tab4:
         st.caption(f"Mostrando {len(df_filtrado)} jugadas")
 
         def resaltar(row):
-            f_gen = normalizar_fecha_iso(row['Fecha Generada'])
-            if not f_gen or df_historial.empty:
+            if df_historial.empty:
                 return [''] * len(row)
-            sorteos = df_historial[df_historial['Fecha'] >= f_gen]
+            f_sorteo = sorteo_de_la_jugada(row['Fecha Generada'], df_historial['Fecha'].tolist())
+            if not f_sorteo:
+                return [''] * len(row)
+            s = df_historial[df_historial['Fecha'] == f_sorteo].iloc[0]
+            gan = {int(s[c]) for c in BOLAS_COLS}
             estilos = [''] * len(row)
             max_ac = 0
-            for _, s in sorteos.iterrows():
-                gan = {int(s[c]) for c in BOLAS_COLS}
-                ac = 0
-                for i, col in enumerate(row.index):
-                    if col in BOLAS_COLS and pd.notnull(row[col]) and int(row[col]) in gan:
-                        estilos[i] = 'background-color: #FFD700; color: black; font-weight: bold'
-                        ac += 1
-                max_ac = max(max_ac, ac)
+            for i, col in enumerate(row.index):
+                if col in BOLAS_COLS and pd.notnull(row[col]) and int(row[col]) in gan:
+                    estilos[i] = 'background-color: #FFD700; color: black; font-weight: bold'
+                    max_ac += 1
             if max_ac >= 6:
                 return ['background-color: #FF4B4B; color: white; font-weight: bold'] * len(row)
             return estilos
@@ -415,6 +436,31 @@ with tab5:
             st.info(res["detalle"])
             st.caption(f"📈 Más frecuente: número {res['mas_sale'][0]} ({res['mas_sale'][1]} veces) · "
                        f"📉 Menos frecuente: número {res['menos_sale'][0]} ({res['menos_sale'][1]} veces)")
+
+    st.divider()
+    st.subheader("🔬 ¿El generador le gana al azar? (backtest)")
+    st.caption("Para cada sorteo pasado genera jugadas usando solo los sorteos anteriores, "
+               "con tus filtros actuales, y cuenta aciertos contra el resultado real.")
+    if st.button("Correr backtest", key="bt_loto") and not df_historial.empty:
+        with st.spinner("Probando sorteo por sorteo..."):
+            res_bt = bt.backtest_generador(
+                df_historial, filtros.generar_predicciones, jugadas_por_sorteo=20,
+                rango_suma=rango_suma, descartar_pares=descartar_pares,
+                descartar_terminaciones=descartar_terminaciones,
+                descartar_consecutivos=descartar_consecutivos,
+                filtro_historico=filtro_historico, usar_gauss=usar_gauss,
+                spread_decenas=spread_decenas)
+        if res_bt.get("error"):
+            st.info(res_bt["error"])
+        else:
+            b1, b2, b3 = st.columns(3)
+            b1.metric("Aciertos por jugada", res_bt["aciertos_medios"],
+                      f"azar: {res_bt['aciertos_azar']}", delta_color="off")
+            b2.metric("Jugadas con 3+", f"{res_bt['pct_3_o_mas']}%",
+                      f"azar: {res_bt['pct_3_o_mas_azar']}%", delta_color="off")
+            b3.metric("Veredicto", res_bt["veredicto"], f"z = {res_bt['z']}", delta_color="off")
+            st.caption(f"{res_bt['sorteos']} sorteos, {res_bt['jugadas']} jugadas. "
+                       "z mayor que 2 sería una ventaja real; entre -2 y 2 es azar.")
 
     st.divider()
     st.subheader("📜 Últimos 30 sorteos oficiales")

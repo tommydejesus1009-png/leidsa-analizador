@@ -16,7 +16,21 @@ if 'memoria_kino' not in st.session_state:
 
 tz_rd = pytz.timezone('America/Santo_Domingo')
 ahora = datetime.datetime.now(tz_rd)
-hoy_str = ahora.strftime("%Y-%m-%d")
+hoy_str = ahora.strftime("%Y-%m-%d %H:%M")  # con hora: decide a qué sorteo va la jugada
+
+
+def sorteo_de_la_jugada_kino(fecha_generada, fechas_sorteos):
+    """Fecha del ÚNICO sorteo al que va una jugada: el primero que se celebra
+    después de generarla (L-S 8:55 PM, domingo 3:55 PM). Sin hora = 00:00."""
+    f = pd.to_datetime(str(fecha_generada), errors='coerce')
+    if pd.isna(f):
+        return None
+    for fs in sorted(fechas_sorteos):
+        d = pd.Timestamp(fs)
+        hora = pd.Timedelta(hours=15, minutes=55) if d.weekday() == 6 else pd.Timedelta(hours=20, minutes=55)
+        if d + hora > f:
+            return fs
+    return None
 
 
 def proximo_sorteo_kino(ahora):
@@ -88,19 +102,20 @@ with st.sidebar:
 st.subheader("👁️ Oráculo Kino: Radar de Premios")
 aciertos_k = []
 if not df_hist.empty and not df_boveda.empty:
+    sorteos_k = {r['Fecha']: [int(r[c]) for c in sk.COLS_KINO[1:]] for _, r in df_hist.iterrows()}
     for _, j in df_boveda.iterrows():
         try:
             mis = [int(j[c]) for c in NUM_COLS]
-            f_gen = str(j['Fecha Generada']).split(' ')[0]
-            for _, s in df_hist[df_hist['Fecha'] >= f_gen].iterrows():
-                sorteo = [int(s[c]) for c in sk.COLS_KINO[1:]]
-                ac = kf.contar_aciertos(mis, sorteo)
-                premio = kf.premio_por_aciertos(ac)
-                if premio > 0:
-                    aciertos_k.append({
-                        "Fecha": s['Fecha'], "Socio": j.get('Socio', 'Tommy'),
-                        "Aciertos": ac, "Premio": premio
-                    })
+            f_sorteo = sorteo_de_la_jugada_kino(j['Fecha Generada'], sorteos_k.keys())
+            if not f_sorteo:
+                continue
+            ac = kf.contar_aciertos(mis, sorteos_k[f_sorteo])
+            premio = kf.premio_por_aciertos(ac)
+            if premio > 0:
+                aciertos_k.append({
+                    "Fecha": f_sorteo, "Socio": j.get('Socio', 'Tommy'),
+                    "Aciertos": ac, "Premio": premio
+                })
         except Exception:
             continue
 
